@@ -82,8 +82,42 @@ def load_blocks_from_raw_s3(raw_bucket: str, raw_key: str):
     return blocks
 
 def build_canonical_document(job_id: str, tenant_id: str, all_parts_blocks):
-    # TODO: implement your real canonical transformation.
-    # Keep "provenance" so you can debug later.
+    # Build a minimal canonical document from Textract LINE blocks.
+    pages = []
+    page_offset = 0
+
+    for part in sorted(all_parts_blocks, key=lambda p: int(p.get("partIndex", 0))):
+        blocks = part.get("blocks", [])
+        lines_by_page = {}
+        max_page_in_part = 1
+
+        for block in blocks:
+            page_no = int(block.get("Page", 1))
+            if page_no > max_page_in_part:
+                max_page_in_part = page_no
+
+            if block.get("BlockType") != "LINE":
+                continue
+            text = (block.get("Text") or "").strip()
+            if not text:
+                continue
+            lines_by_page.setdefault(page_no, []).append(text)
+
+        for local_page in sorted(lines_by_page.keys()):
+            global_page = page_offset + local_page
+            line_texts = lines_by_page[local_page]
+            pages.append(
+                {
+                    "pageNumber": global_page,
+                    "partIndex": int(part.get("partIndex", 0)),
+                    "partPageNumber": local_page,
+                    "lineCount": len(line_texts),
+                    "text": "\n".join(line_texts),
+                }
+            )
+
+        page_offset += max_page_in_part
+
     return {
         "documentId": f"{tenant_id}:{job_id}",
         "jobId": job_id,
@@ -104,7 +138,7 @@ def build_canonical_document(job_id: str, tenant_id: str, all_parts_blocks):
                 ]
             }
         ],
-        "pages": []
+        "pages": pages
     }
 
 def process(job_id: str, tenant_id: str, parts: list, textract_jobs: list):
