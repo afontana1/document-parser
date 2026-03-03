@@ -1,4 +1,9 @@
-import os, json, time, tempfile, subprocess, shutil
+import json
+import os
+import subprocess
+import tempfile
+import time
+
 import boto3
 
 s3 = boto3.client("s3")
@@ -6,19 +11,12 @@ ddb = boto3.client("dynamodb")
 
 RAW_BUCKET = os.environ["RAW_BUCKET"]
 JOBS_TABLE = os.environ["JOBS_TABLE"]
-
-JOB_ID = os.environ["JOB_ID"]
-TENANT_ID = os.environ["TENANT_ID"]
-INPUT_BUCKET = os.environ["INPUT_BUCKET"]
-INPUT_KEY = os.environ["INPUT_KEY"]
-
 SPLIT_THRESHOLD_BYTES = int(os.environ.get("SPLIT_THRESHOLD_BYTES", "450000000"))
 
-def ddb_update(status: str = None, **fields):
+def ddb_update(job_id: str, status: str = None, **fields):
     expr_names = {}
     expr_vals = {}
     sets = []
-    adds = []
 
     if status is not None:
         expr_names["#s"] = "status"
@@ -40,7 +38,7 @@ def ddb_update(status: str = None, **fields):
     update_expr = "SET " + ", ".join(sets)
     ddb.update_item(
         TableName=JOBS_TABLE,
-        Key={"jobId": {"S": JOB_ID}},
+        Key={"jobId": {"S": job_id}},
         UpdateExpression=update_expr,
         ExpressionAttributeNames=expr_names or None,
         ExpressionAttributeValues=expr_vals,
@@ -127,16 +125,16 @@ def build_parts_under_threshold(page_files: list[str], threshold_bytes: int, wor
 
     return verified
 
-def upload_parts_and_write_ddb(part_paths: list[str]) -> list[dict]:
+def upload_parts_and_write_ddb(job_id: str, tenant_id: str, part_paths: list[str]) -> list[dict]:
     parts = []
     for idx, p in enumerate(part_paths, start=1):
-        part_key = f"{TENANT_ID}/{JOB_ID}/input/parts/part-{idx:04d}.pdf"
+        part_key = f"{tenant_id}/{job_id}/input/parts/part-{idx:04d}.pdf"
         s3.upload_file(p, RAW_BUCKET, part_key)
         parts.append({"partIndex": idx, "bucket": RAW_BUCKET, "key": part_key})
 
     ddb.update_item(
         TableName=JOBS_TABLE,
-        Key={"jobId": {"S": JOB_ID}},
+        Key={"jobId": {"S": job_id}},
         UpdateExpression="SET partsJson=:pj, partsTotal=:pt, updatedAt=:u",
         ExpressionAttributeValues={
             ":pj": {"S": json.dumps(parts)},
@@ -146,15 +144,15 @@ def upload_parts_and_write_ddb(part_paths: list[str]) -> list[dict]:
     )
     return parts
 
-def main():
+def process(job_id: str, tenant_id: str, input_bucket: str, input_key: str) -> dict:
     try:
-        ddb_update("SPLITTING")
+        ddb_update(job_id, "SPLITTING")
         with tempfile.TemporaryDirectory() as td:
             local_in = os.path.join(td, "in.pdf")
             pages_dir = os.path.join(td, "pages")
             parts_dir = os.path.join(td, "parts")
 
-            s3.download_file(INPUT_BUCKET, INPUT_KEY, local_in)
+            s3.download_file(input_bucket, input_key, local_in)
 
             page_files = qpdf_split_to_pages(local_in, pages_dir)
             part_paths = build_parts_under_threshold(page_files, SPLIT_THRESHOLD_BYTES, parts_dir)
@@ -162,14 +160,26 @@ def main():
             if not part_paths:
                 raise RuntimeError("No parts produced")
 
-            upload_parts_and_write_ddb(part_paths)
-
-            # Optional: helps UI; SFN will set TEXTRACT_RUNNING anyway
-            ddb_update("TEXTRACT_RUNNING")
+            parts = upload_parts_and_write_ddb(job_id, tenant_id, part_paths)
+            return {"parts": parts, "partsTotal": len(parts)}
 
     except Exception as e:
-        ddb_update("FAILED", errorMessage=f"{type(e).__name__}: {e}")
+        ddb_update(job_id, "FAILED", errorMessage=f"{type(e).__name__}: {e}")
         raise
 
+def handler(event, context):
+    job_id = event["jobId"]
+    tenant_id = event["tenantId"]
+    input_obj = event["input"]
+    input_bucket = input_obj["bucket"]
+    input_key = input_obj["key"]
+    return process(job_id, tenant_id, input_bucket, input_key)
+
 if __name__ == "__main__":
-    main()
+    # Backward-compatible local/CLI mode.
+    process(
+        os.environ["JOB_ID"],
+        os.environ["TENANT_ID"],
+        os.environ["INPUT_BUCKET"],
+        os.environ["INPUT_KEY"],
+    )

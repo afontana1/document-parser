@@ -1,17 +1,8 @@
-# postprocess/Dockerfile
-FROM python:3.12-slim
+FROM public.ecr.aws/lambda/python:3.12
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates \
-  && rm -rf /var/lib/apt/lists/*
+COPY postprocess/requirements.txt ${LAMBDA_TASK_ROOT}/requirements.txt
+RUN pip install --no-cache-dir -r ${LAMBDA_TASK_ROOT}/requirements.txt
 
-RUN useradd -m -u 10001 appuser
-WORKDIR /app
+COPY postprocess/postprocess.py ${LAMBDA_TASK_ROOT}/postprocess.py
 
-COPY postprocess/requirements.txt /app/requirements.txt
-RUN pip install --no-cache-dir -r /app/requirements.txt
-
-COPY postprocess/postprocess.py /app/postprocess.py
-
-USER 10001
-CMD ["python", "/app/postprocess.py"]
+CMD ["postprocess.handler"]

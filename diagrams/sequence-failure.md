@@ -1,24 +1,26 @@
 ```plantuml
 @startuml
 participant "Step Functions" as SFN
+participant "Textract Worker Lambda" as TXW
 participant "Textract" as TEXTRACT
 participant "DynamoDB" as DDB
 
 SFN -> DDB : status=TEXTRACT_RUNNING
-SFN -> TEXTRACT : StartDocumentAnalysis(...)
-TEXTRACT --> SFN : textractJobId
+SFN -> TXW : Invoke(part)
+TXW -> TEXTRACT : StartDocumentAnalysis(TABLES,FORMS)
 
-loop poll
-  SFN -> TEXTRACT : GetDocumentAnalysis(textractJobId)
-  TEXTRACT --> SFN : FAILED (error)
+loop poll inside Lambda
+  TXW -> TEXTRACT : GetDocumentAnalysis(jobId)
+  TEXTRACT --> TXW : FAILED (error)
 end
 
+TXW --> SFN : error
 SFN -> DDB : status=FAILED, errorMessage
 
 note right of SFN
-Retries:
-- Transient AWS errors retried automatically
-- Business failures (limits, invalid PDF) stop
+Failure behavior:
+- Any failed part fails the Map item
+- Map failure transitions job to FAILED
 end note
 @enduml
 ```

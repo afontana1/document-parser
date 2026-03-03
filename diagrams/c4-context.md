@@ -4,14 +4,14 @@
 
 Person(user, "End User", "Uploads documents and retrieves parsed results via UI")
 Person(producer, "Offline Producer", "Batch submits jobs programmatically")
-Person(ops, "Ops/Admin", "Monitors system health, failures, and costs")
+Person(ops, "Ops/Admin", "Monitors health, failures, and costs")
 
 System_Boundary(sys, "Document Parsing Platform") {
-  System(system, "Document Parsing Platform", "Async document parsing + normalization into canonical JSON output")
+  System(system, "Document Parsing Platform", "Async pipeline with split + parallel extraction + postprocess")
 }
 
-System_Ext(textract, "Amazon Textract", "Async OCR + tables/forms extraction")
-System_Ext(s3, "Amazon S3", "Raw and parsed object storage")
+System_Ext(textract, "Amazon Textract", "Async OCR + table/forms extraction")
+System_Ext(s3, "Amazon S3", "Raw, parsed (raw textract), and parsed-final object storage")
 System_Ext(ddb, "Amazon DynamoDB", "Job state store for polling")
 System_Ext(cw, "Amazon CloudWatch", "Logs, metrics, alarms")
 
@@ -19,9 +19,9 @@ Rel(user, system, "Create job / upload / start / poll / fetch result", "HTTPS")
 Rel(producer, system, "Create job / upload / start / poll / fetch result", "HTTPS")
 Rel(ops, system, "Observe and operate", "AWS Console / dashboards")
 
-Rel(system, s3, "Stores raw + parsed artifacts")
+Rel(system, s3, "Stores raw + parsed + parsed-final artifacts")
 Rel(system, ddb, "Reads/writes job states")
-Rel(system, textract, "Starts and polls async analysis")
+Rel(system, textract, "Invokes via Textract Worker Lambda")
 Rel(system, cw, "Emits logs/metrics")
 
 SHOW_LEGEND()

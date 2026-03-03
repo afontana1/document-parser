@@ -1,4 +1,4 @@
-```plantuml
+﻿```plantuml
 @startuml
 left to right direction
 actor "End User (Web UI)" as User
@@ -11,9 +11,10 @@ rectangle "Document Parsing Platform" {
   usecase "Start Processing" as UC3
   usecase "Poll Job Status" as UC4
   usecase "Fetch Result" as UC5
-  usecase "Handle Failures / Retry" as UC6
-  usecase "View Metrics / Logs" as UC7
-  usecase "Manage Config (limits, concurrency)" as UC8
+  usecase "Parallel Chunk Extraction" as UC6
+  usecase "Handle Failures / Retry" as UC7
+  usecase "View Metrics / Logs" as UC8
+  usecase "Manage Config\n(split threshold, max concurrency)" as UC9
 }
 
 User --> UC1
@@ -28,8 +29,10 @@ Producer --> UC3
 Producer --> UC4
 Producer --> UC5
 
-Ops --> UC6
 Ops --> UC7
 Ops --> UC8
+Ops --> UC9
+
+UC3 --> UC6 : <<includes>>
 @enduml
 ```

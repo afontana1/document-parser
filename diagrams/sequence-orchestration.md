@@ -1,44 +1,45 @@
 ```plantuml
 @startuml
 participant "Step Functions" as SFN
-participant "Split Task (ECS)" as SPLIT
+participant "Splitter Lambda" as SPLIT
 participant "S3 Raw" as S3RAW
+participant "Textract Worker Lambda" as TXW
 participant "Textract" as TEXTRACT
-participant "PostProcess Task (ECS)" as POST
-participant "S3 Parsed" as S3PARSED
+participant "S3 Parsed (raw textract json)" as S3PARSED
+participant "PostProcess Lambda" as POST
+participant "S3 Parsed Final" as S3FINAL
 participant "DynamoDB" as DDB
 
 SFN -> DDB : Update status=STARTED
 
-alt PDF > 500MB OR policy says split
-  SFN -> SPLIT : RunTask(jobId, inputS3Uri)
+alt PDF exceeds split threshold
+  SFN -> SPLIT : Invoke(jobId, inputS3Uri)
   SPLIT -> S3RAW : Read original.pdf
   SPLIT -> S3RAW : Write parts/part-0001.pdf...
-  SPLIT --> SFN : {parts[]}
 else no split
   SFN --> SFN : parts=[original.pdf]
 end
 
 SFN -> DDB : Update status=TEXTRACT_RUNNING
 
-loop for each part (Map)
-  SFN -> TEXTRACT : StartDocumentAnalysis(partS3Uri, TABLES+FORMS)
-  TEXTRACT --> SFN : textractJobId
+loop for each part (Map, parallel)
+  SFN -> TXW : Invoke(part)
+  TXW -> TEXTRACT : StartDocumentAnalysis(TABLES,FORMS)
 
-  loop poll
-    SFN -> TEXTRACT : GetDocumentAnalysis(textractJobId)
-    TEXTRACT --> SFN : IN_PROGRESS / SUCCEEDED / FAILED (+NextToken)
+  loop poll in worker
+    TXW -> TEXTRACT : GetDocumentAnalysis(textractJobId)
+    TEXTRACT --> TXW : IN_PROGRESS / SUCCEEDED / FAILED
   end
 
-  SFN -> S3PARSED : Write textract raw pages (optional)
+  TXW -> S3PARSED : Write textract/part-0001.json
+  TXW --> SFN : {partIndex, textractJobId, textractRawKey}
   SFN -> DDB : partsDone++
 end
 
-SFN -> DDB : Update status=POSTPROCESSING
-SFN -> POST : RunTask(jobId, parts, textractRefs)
-POST -> S3PARSED : Write output/document.json (+md)
+SFN -> DDB : Persist textractJobsJson, status=POSTPROCESSING
+SFN -> POST : Invoke(jobId, parts, textractJobs)
+POST -> S3PARSED : Read textract/*.json
+POST -> S3FINAL : Write output/document.json
 POST -> DDB : Update status=SUCCEEDED, outputS3Uri
-
-SFN --> SFN : Done
 @enduml
 ```

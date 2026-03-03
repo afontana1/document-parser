@@ -1,33 +1,23 @@
-# Poll intervals, backoff, SLA
-
-- client poll scheduling
-- server job status transitions
-- textract job status
-- recommended backoff pattern
+# Poll intervals, backoff, and job timeline
 
 ```plantuml
 @startuml
-' Optimized for viewability in common VSCode PlantUML renderers:
-' - Use minute "ticks" instead of seconds to avoid a super-wide time axis
-' - Increase font + DPI + scale for readability
-
-scale 1.5
-skinparam dpi 220
-skinparam defaultFontSize 18
-skinparam padding 10
+scale 1.3
+skinparam dpi 180
+skinparam defaultFontSize 16
 
 robust "Client Polling" as CP
 robust "Job Status (DynamoDB)" as JS
+robust "Textract Worker (Lambda)" as TXW
 robust "Textract Job" as TJ
+robust "S3 Parsed (raw textract)" as S3P
+robust "PostProcess (Lambda)" as POST
 robust "Orchestrator (SFN)" as SF
-
-' Time axis: MINUTES (tick = ~1 minute)
-' Original seconds mapped roughly to minutes:
-' 0s=0m, 10s~0m, 20s~0m, 60s=1m, 120s=2m, 300s=5m, 900s=15m, 1800s=30m, 2400s=40m, 2550s~43m
 
 @0
 CP is "idle"
 JS is "UPLOADING"
+TXW is "N/A"
 TJ is "N/A"
 SF is "N/A"
 
@@ -36,12 +26,12 @@ JS is "SUBMITTED"
 SF is "STARTED"
 
 @0
-SF is "TEXTRACT_RUNNING"
-TJ is "IN_PROGRESS"
 JS is "TEXTRACT_RUNNING"
-CP is "poll q=2s"
-
-@1
+SF is "ExtractMap(parallel)"
+TXW is "invoke per part"
+TJ is "IN_PROGRESS"
+S3P is "N/A"
+POST is "N/A"
 CP is "poll q=2s"
 
 @2
@@ -58,8 +48,11 @@ CP is "poll q=60s"
 
 @40
 TJ is "SUCCEEDED"
+TXW is "done"
+S3P is "part json written"
 SF is "POSTPROCESSING"
 JS is "POSTPROCESSING"
+POST is "merge/normalize"
 
 @43
 JS is "SUCCEEDED"
@@ -67,19 +60,15 @@ SF is "DONE"
 CP is "fetch result"
 
 legend right
-Time axis is minutes (compressed from seconds for readability).
+Worker behavior per part:
+- StartDocumentAnalysis(TABLES,FORMS)
+- Poll GetDocumentAnalysis
+- Dump raw textract json to parsed bucket
+- Return textractJobId + raw key on success
 
-Client polling backoff:
-- 0–2 min: every 2s
-- 2–5 min: every 5s
-- 5–15 min: every 10s
-- 15–30 min: every 30s
-- 30+ min: every 60s
-
-SLA example:
-- P50: <= 10 min
-- P95: <= 45 min
-- Hard timeout: 6 hours per job
+Map behavior:
+- Parts run in parallel (MaxConcurrency)
+- Any part failure -> job FAILED
 endlegend
 
 @enduml

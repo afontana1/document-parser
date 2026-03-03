@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: "2010-09-09"
-Description: Async PDF parsing platform (API Gateway + Lambda + Step Functions + ECS/Fargate + Textract + S3 + DynamoDB)
+Description: Async PDF parsing platform (API Gateway + Lambda + Step Functions + Textract + S3 + DynamoDB)
 
 Parameters:
   ProjectName:
@@ -10,7 +10,7 @@ Parameters:
     Default: prod
     AllowedValues: [dev, staging, prod]
 
-  # Networking for ECS Fargate tasks
+  # Networking
   VpcId:
     Type: AWS::EC2::VPC::Id
   PrivateSubnetIds:
@@ -25,6 +25,21 @@ Parameters:
   PostProcessorImage:
     Type: String
     Description: ECR image URI for postprocessor task (e.g., 123456789012.dkr.ecr.us-west-2.amazonaws.com/postprocess:1)
+  CreateJobFunctionImage:
+    Type: String
+    Description: ECR image URI for create-job Lambda (e.g., 123456789012.dkr.ecr.us-west-2.amazonaws.com/create-job-lambda:1)
+  StartJobFunctionImage:
+    Type: String
+    Description: ECR image URI for start-job Lambda (e.g., 123456789012.dkr.ecr.us-west-2.amazonaws.com/start-job-lambda:1)
+  GetJobStatusFunctionImage:
+    Type: String
+    Description: ECR image URI for get-job-status Lambda (e.g., 123456789012.dkr.ecr.us-west-2.amazonaws.com/get-job-status-lambda:1)
+  GetJobResultFunctionImage:
+    Type: String
+    Description: ECR image URI for get-job-result Lambda (e.g., 123456789012.dkr.ecr.us-west-2.amazonaws.com/get-job-result-lambda:1)
+  TextractWorkerFunctionImage:
+    Type: String
+    Description: ECR image URI for textract-worker Lambda (e.g., 123456789012.dkr.ecr.us-west-2.amazonaws.com/textract-worker-lambda:1)
 
   # Limits / behavior
   SplitThresholdBytes:
@@ -33,8 +48,11 @@ Parameters:
   PartsMaxConcurrency:
     Type: Number
     Default: 3
+  PostprocessTimeoutSeconds:
+    Type: Number
+    Default: 900
     MinValue: 1
-    MaxValue: 20
+    MaxValue: 3600
 
   JobTtlDays:
     Type: Number
@@ -61,17 +79,18 @@ Resources:
   # S3 Buckets
   ############################################
   RawBucket:
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
     Type: AWS::S3::Bucket
     Properties:
       CorsConfiguration:
         CorsRules:
           - AllowedMethods: [PUT, POST, GET, HEAD]
             AllowedOrigins:
-              - "https://localhost"
+              - !Ref FrontendOrigin
             AllowedHeaders: ["*"]
             ExposedHeaders: ["ETag"]
             MaxAge: 3000
-      BucketName: !Sub "${ProjectName}-${Environment}-raw-${AWS::AccountId}-${AWS::Region}"
       VersioningConfiguration: { Status: Enabled }
       BucketEncryption:
         ServerSideEncryptionConfiguration:
@@ -107,9 +126,10 @@ Resources:
                 aws:SecureTransport: false
 
   ParsedBucket:
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
     Type: AWS::S3::Bucket
     Properties:
-      BucketName: !Sub "${ProjectName}-${Environment}-parsed-${AWS::AccountId}-${AWS::Region}"
       VersioningConfiguration: { Status: Enabled }
       BucketEncryption:
         ServerSideEncryptionConfiguration:
@@ -121,7 +141,27 @@ Resources:
         RestrictPublicBuckets: true
       LifecycleConfiguration:
         Rules:
-          - Id: ExpireParsed
+          - Id: ExpireParsedRawTextract
+            Status: Enabled
+            ExpirationInDays: !Ref JobTtlDays
+
+  ParsedFinalBucket:
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Type: AWS::S3::Bucket
+    Properties:
+      VersioningConfiguration: { Status: Enabled }
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireParsedFinal
             Status: Enabled
             ExpirationInDays: !Ref JobTtlDays
 
@@ -131,7 +171,6 @@ Resources:
   DocumentJobsTable:
     Type: AWS::DynamoDB::Table
     Properties:
-      TableName: !Sub "${ProjectName}-${Environment}-jobs"
       BillingMode: PAY_PER_REQUEST
       AttributeDefinitions:
         - AttributeName: jobId
@@ -144,51 +183,19 @@ Resources:
         Enabled: true
 
   ############################################
-  # CloudWatch Log Groups
+  # Lambda: Splitter + Postprocess
   ############################################
-  SplitterLogGroup:
-    Type: AWS::Logs::LogGroup
-    Properties:
-      LogGroupName: !Sub "/${ProjectName}/${Environment}/splitter"
-      RetentionInDays: !If [IsProd, 30, 7]
-
-  PostProcessorLogGroup:
-    Type: AWS::Logs::LogGroup
-    Properties:
-      LogGroupName: !Sub "/${ProjectName}/${Environment}/postprocess"
-      RetentionInDays: !If [IsProd, 30, 7]
-
-  ############################################
-  # ECS Cluster + Task Roles + Task Definitions
-  ############################################
-  ProcessingCluster:
-    Type: AWS::ECS::Cluster
-    Properties:
-      ClusterName: !Sub "${ProjectName}-${Environment}-cluster"
-
-  EcsExecutionRole:
+  SplitterLambdaRole:
     Type: AWS::IAM::Role
     Properties:
-      RoleName: !Sub "${ProjectName}-${Environment}-ecs-exec"
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
         Statement:
           - Effect: Allow
-            Principal: { Service: ecs-tasks.amazonaws.com }
+            Principal: { Service: lambda.amazonaws.com }
             Action: sts:AssumeRole
       ManagedPolicyArns:
-        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
-
-  SplitterTaskRole:
-    Type: AWS::IAM::Role
-    Properties:
-      RoleName: !Sub "${ProjectName}-${Environment}-splitter-task"
-      AssumeRolePolicyDocument:
-        Version: "2012-10-17"
-        Statement:
-          - Effect: Allow
-            Principal: { Service: ecs-tasks.amazonaws.com }
-            Action: sts:AssumeRole
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
       Policies:
         - PolicyName: SplitterAccess
           PolicyDocument:
@@ -203,16 +210,32 @@ Resources:
                 Action: [dynamodb:UpdateItem, dynamodb:GetItem]
                 Resource: !GetAtt DocumentJobsTable.Arn
 
-  PostProcessorTaskRole:
+  SplitterFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      PackageType: Image
+      Code:
+        ImageUri: !Ref SplitterImage
+      Role: !GetAtt SplitterLambdaRole.Arn
+      Timeout: 900
+      MemorySize: 3008
+      Environment:
+        Variables:
+          RAW_BUCKET: !Ref RawBucket
+          JOBS_TABLE: !Ref DocumentJobsTable
+          SPLIT_THRESHOLD_BYTES: !Ref SplitThresholdBytes
+
+  PostProcessorLambdaRole:
     Type: AWS::IAM::Role
     Properties:
-      RoleName: !Sub "${ProjectName}-${Environment}-post-task"
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
         Statement:
           - Effect: Allow
-            Principal: { Service: ecs-tasks.amazonaws.com }
+            Principal: { Service: lambda.amazonaws.com }
             Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
       Policies:
         - PolicyName: PostProcessAccess
           PolicyDocument:
@@ -225,6 +248,8 @@ Resources:
                   - !Sub "${RawBucket.Arn}/*"
                   - !GetAtt ParsedBucket.Arn
                   - !Sub "${ParsedBucket.Arn}/*"
+                  - !GetAtt ParsedFinalBucket.Arn
+                  - !Sub "${ParsedFinalBucket.Arn}/*"
               - Effect: Allow
                 Action: [dynamodb:UpdateItem, dynamodb:GetItem]
                 Resource: !GetAtt DocumentJobsTable.Arn
@@ -233,66 +258,73 @@ Resources:
                   - textract:GetDocumentAnalysis
                 Resource: "*"
 
-  SplitterTaskDefinition:
-    Type: AWS::ECS::TaskDefinition
+  PostProcessorFunction:
+    Type: AWS::Lambda::Function
     Properties:
-      Family: !Sub "${ProjectName}-${Environment}-splitter"
-      RequiresCompatibilities: [FARGATE]
-      NetworkMode: awsvpc
-      Cpu: "2048"
-      Memory: "4096"
-      ExecutionRoleArn: !GetAtt EcsExecutionRole.Arn
-      TaskRoleArn: !GetAtt SplitterTaskRole.Arn
-      ContainerDefinitions:
-        - Name: splitter
-          Image: !Ref SplitterImage
-          Essential: true
-          LogConfiguration:
-            LogDriver: awslogs
-            Options:
-              awslogs-region: !Ref AWS::Region
-              awslogs-group: !Ref SplitterLogGroup
-              awslogs-stream-prefix: ecs
-          Environment:
-            - Name: RAW_BUCKET
-              Value: !Ref RawBucket
-            - Name: JOBS_TABLE
-              Value: !Ref DocumentJobsTable
-            - Name: SPLIT_THRESHOLD_BYTES
-              Value: !Ref SplitThresholdBytes
-          # Your container should read JOB_ID, TENANT_ID, INPUT_BUCKET, INPUT_KEY and write parts under:
-          # s3://RAW_BUCKET/{tenantId}/{jobId}/input/parts/part-0001.pdf ...
+      PackageType: Image
+      Code:
+        ImageUri: !Ref PostProcessorImage
+      Role: !GetAtt PostProcessorLambdaRole.Arn
+      Timeout: 900
+      MemorySize: 3008
+      Environment:
+        Variables:
+          RAW_BUCKET: !Ref RawBucket
+          PARSED_BUCKET: !Ref ParsedBucket
+          PARSED_FINAL_BUCKET: !Ref ParsedFinalBucket
+          JOBS_TABLE: !Ref DocumentJobsTable
+          MAX_TEXTRACT_PAGES_PER_PART: "2000"
 
-  PostProcessorTaskDefinition:
-    Type: AWS::ECS::TaskDefinition
+  TextractWorkerLambdaRole:
+    Type: AWS::IAM::Role
     Properties:
-      Family: !Sub "${ProjectName}-${Environment}-postprocess"
-      RequiresCompatibilities: [FARGATE]
-      NetworkMode: awsvpc
-      Cpu: "4096"
-      Memory: "8192"
-      ExecutionRoleArn: !GetAtt EcsExecutionRole.Arn
-      TaskRoleArn: !GetAtt PostProcessorTaskRole.Arn
-      ContainerDefinitions:
-        - Name: postprocess
-          Image: !Ref PostProcessorImage
-          Essential: true
-          LogConfiguration:
-            LogDriver: awslogs
-            Options:
-              awslogs-region: !Ref AWS::Region
-              awslogs-group: !Ref PostProcessorLogGroup
-              awslogs-stream-prefix: ecs
-          Environment:
-            - Name: RAW_BUCKET
-              Value: !Ref RawBucket
-            - Name: PARSED_BUCKET
-              Value: !Ref ParsedBucket
-            - Name: JOBS_TABLE
-              Value: !Ref DocumentJobsTable
-          # Your container should read JOB_ID, TENANT_ID, PARTS_JSON, TEXTRACT_JOB_IDS_JSON and write:
-          # s3://PARSED_BUCKET/{tenantId}/{jobId}/output/document.json
-          # and update DynamoDB output pointer.
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: TextractWorkerAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - textract:StartDocumentAnalysis
+                  - textract:GetDocumentAnalysis
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                  - s3:PutObject
+                Resource: !Sub "${RawBucket.Arn}/*"
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                Resource: !Sub "${ParsedBucket.Arn}/*"
+
+  TextractWorkerFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      PackageType: Image
+      Code:
+        ImageUri: !Ref TextractWorkerFunctionImage
+      Role: !GetAtt TextractWorkerLambdaRole.Arn
+      Timeout: 900
+      MemorySize: 1024
+      Environment:
+        Variables:
+          FEATURE_TYPES: "TABLES,FORMS"
+          PARSED_BUCKET: !Ref ParsedBucket
+          INITIAL_WAIT_SECONDS: "10"
+          WAIT_SECONDS_LOW: "30"
+          WAIT_SECONDS_HIGH: "60"
+          LOW_BACKOFF_POLLS: "6"
+          MAX_POLLS: "40"
 
   ############################################
   # Step Functions Role + State Machine
@@ -300,7 +332,6 @@ Resources:
   StepFunctionsRole:
     Type: AWS::IAM::Role
     Properties:
-      RoleName: !Sub "${ProjectName}-${Environment}-sfn"
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
         Statement:
@@ -322,39 +353,20 @@ Resources:
                   - !Sub "${RawBucket.Arn}/*"
                   - !GetAtt ParsedBucket.Arn
                   - !Sub "${ParsedBucket.Arn}/*"
+                  - !GetAtt ParsedFinalBucket.Arn
+                  - !Sub "${ParsedFinalBucket.Arn}/*"
               - Effect: Allow
                 Action:
-                  - ecs:RunTask
-                  - ecs:DescribeTasks
-                  - ecs:StopTask
-                Resource: "*"
-              - Effect: Allow
-                Action: iam:PassRole
+                  - lambda:InvokeFunction
                 Resource:
-                  - !GetAtt EcsExecutionRole.Arn
-                  - !GetAtt SplitterTaskRole.Arn
-                  - !GetAtt PostProcessorTaskRole.Arn
-              - Effect: Allow
-                Action:
-                  - textract:StartDocumentAnalysis
-                  - textract:GetDocumentAnalysis
-                Resource: "*"
-              - Sid: EventBridgeManagedRuleForSyncIntegrations
-                Effect: Allow
-                Action:
-                  - events:PutRule
-                  - events:PutTargets
-                  - events:DescribeRule
-                  - events:RemoveTargets
-                  - events:DeleteRule
-                  - events:ListTargetsByRule
-                Resource: "*"
+                  - !GetAtt SplitterFunction.Arn
+                  - !GetAtt TextractWorkerFunction.Arn
+                  - !GetAtt PostProcessorFunction.Arn
 
 
   OrchestratorStateMachine:
     Type: AWS::StepFunctions::StateMachine
     Properties:
-      StateMachineName: !Sub "${ProjectName}-${Environment}-orchestrator"
       RoleArn: !GetAtt StepFunctionsRole.Arn
       DefinitionString:
         Fn::Sub:
@@ -379,6 +391,7 @@ Resources:
                         ":pd": { "N": "0" }
                       }
                     },
+                    "ResultPath": null,
                     "Next": "MaybeSplit",
                     "Catch": [{ "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "MarkFailed" }]
                   },
@@ -386,9 +399,27 @@ Resources:
                   "MaybeSplit": {
                     "Type": "Choice",
                     "Choices": [
+                      { "Variable": "$.input.bytes", "IsPresent": false, "Next": "MarkFailedMissingInputBytes" },
                       { "Variable": "$.input.bytes", "NumericGreaterThan": ${SplitThresholdBytes}, "Next": "MarkSplitting" }
                     ],
-                    "Default": "WriteNoSplitPartsToDdb"
+                    "Default": "BuildSinglePart"
+                  },
+
+                  "MarkFailedMissingInputBytes": {
+                    "Type": "Task",
+                    "Resource": "arn:aws:states:::dynamodb:updateItem",
+                    "Parameters": {
+                      "TableName": "${DocumentJobsTable}",
+                      "Key": { "jobId": { "S.$": "$.jobId" } },
+                      "UpdateExpression": "SET #s = :s, updatedAt = :u, errorMessage = :e",
+                      "ExpressionAttributeNames": { "#s": "status" },
+                      "ExpressionAttributeValues": {
+                        ":s": { "S": "FAILED" },
+                        ":u": { "S.$": "$$.State.EnteredTime" },
+                        ":e": { "S": "Missing required field: input.bytes" }
+                      }
+                    },
+                    "End": true
                   },
 
                   "MarkSplitting": {
@@ -404,38 +435,43 @@ Resources:
                         ":u": { "S.$": "$$.State.EnteredTime" }
                       }
                     },
+                    "ResultPath": null,
                     "Next": "RunSplitter",
                     "Catch": [{ "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "MarkFailed" }]
                   },
 
                   "RunSplitter": {
                     "Type": "Task",
-                    "Resource": "arn:aws:states:::ecs:runTask.sync",
+                    "Resource": "arn:aws:states:::lambda:invoke",
                     "Parameters": {
-                      "LaunchType": "FARGATE",
-                      "Cluster": "${ProcessingCluster}",
-                      "TaskDefinition": "${SplitterTaskDefinition}",
-                      "NetworkConfiguration": {
-                        "AwsvpcConfiguration": {
-                          "Subnets": ${PrivateSubnetIdsJson},
-                          "SecurityGroups": ["${SecurityGroupId}"],
-                          "AssignPublicIp": "DISABLED"
-                        }
-                      },
-                      "Overrides": {
-                        "ContainerOverrides": [{
-                          "Name": "splitter",
-                          "Environment": [
-                            {"Name": "JOB_ID", "Value.$": "$.jobId"},
-                            {"Name": "TENANT_ID", "Value.$": "$.tenantId"},
-                            {"Name": "INPUT_BUCKET", "Value.$": "$.input.bucket"},
-                            {"Name": "INPUT_KEY", "Value.$": "$.input.key"}
-                          ]
-                        }]
+                      "FunctionName": "${SplitterFunction.Arn}",
+                      "Payload": {
+                        "jobId.$": "$.jobId",
+                        "tenantId.$": "$.tenantId",
+                        "input.$": "$.input"
                       }
                     },
+                    "ResultPath": null,
                     "Next": "ReadPartsFromDdb",
                     "Catch": [{ "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "MarkFailed" }]
+                  },
+
+                  "BuildSinglePart": {
+                    "Type": "Pass",
+                    "Parameters": {
+                      "jobId.$": "$.jobId",
+                      "tenantId.$": "$.tenantId",
+                      "options.$": "$.options",
+                      "input.$": "$.input",
+                      "parts": [
+                        {
+                          "partIndex": 1,
+                          "bucket.$": "$.input.bucket",
+                          "key.$": "$.input.key"
+                        }
+                      ]
+                    },
+                    "Next": "WriteNoSplitPartsToDdb"
                   },
 
                   "WriteNoSplitPartsToDdb": {
@@ -447,13 +483,14 @@ Resources:
                       "UpdateExpression": "SET partsJson = :pj, partsTotal = :pt, partsDone = :pd, updatedAt = :u",
                       "ExpressionAttributeValues": {
                         ":pj": {
-                          "S.$": "States.Format('[{\"partIndex\":1,\"bucket\":\"{}\",\"key\":\"{}\"}]', $.input.bucket, $.input.key)"
+                          "S.$": "States.Format('[\\{\"partIndex\":1,\"bucket\":\"{}\",\"key\":\"{}\"\\}]', $.input.bucket, $.input.key)"
                         },
                         ":pt": { "N": "1" },
                         ":pd": { "N": "0" },
                         ":u": { "S.$": "$$.State.EnteredTime" }
                       }
                     },
+                    "ResultPath": null,
                     "Next": "ReadPartsFromDdb",
                     "Catch": [{ "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "MarkFailed" }]
                   },
@@ -480,9 +517,20 @@ Resources:
                   },
 
                   "NoPartsFail": {
-                    "Type": "Fail",
-                    "Error": "NO_PARTS",
-                    "Cause": "Splitter did not produce partsJson in DynamoDB"
+                    "Type": "Task",
+                    "Resource": "arn:aws:states:::dynamodb:updateItem",
+                    "Parameters": {
+                      "TableName": "${DocumentJobsTable}",
+                      "Key": { "jobId": { "S.$": "$.jobId" } },
+                      "UpdateExpression": "SET #s = :s, updatedAt = :u, errorMessage = :e",
+                      "ExpressionAttributeNames": { "#s": "status" },
+                      "ExpressionAttributeValues": {
+                        ":s": { "S": "FAILED" },
+                        ":u": { "S.$": "$$.State.EnteredTime" },
+                        ":e": { "S": "Splitter did not produce partsJson in DynamoDB" }
+                      }
+                    },
+                    "End": true
                   },
 
                   "ParsePartsJson": {
@@ -512,6 +560,7 @@ Resources:
                         ":pd": { "N": "0" }
                       }
                     },
+                    "ResultPath": null,
                     "Next": "ExtractMap",
                     "Catch": [{ "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "MarkFailed" }]
                   },
@@ -524,80 +573,26 @@ Resources:
                       "jobId.$": "$.jobId",
                       "tenantId.$": "$.tenantId",
                       "options.$": "$.options",
-                      "part.$": "$$.Map.Item.Value",
-                      "pollCount": 0
+                      "part.$": "$$.Map.Item.Value"
                     },
                     "Iterator": {
-                      "StartAt": "StartTextract",
+                      "StartAt": "InvokeTextractWorker",
                       "States": {
-                        "StartTextract": {
+                        "InvokeTextractWorker": {
                           "Type": "Task",
-                          "Resource": "arn:aws:states:::aws-sdk:textract:startDocumentAnalysis",
+                          "Resource": "arn:aws:states:::lambda:invoke",
                           "Parameters": {
-                            "DocumentLocation": { "S3Object": { "Bucket.$": "$.part.bucket", "Name.$": "$.part.key" } },
-                            "FeatureTypes": ["TABLES","FORMS"]
+                            "FunctionName": "${TextractWorkerFunction.Arn}",
+                            "Payload": {
+                              "jobId.$": "$.jobId",
+                              "tenantId.$": "$.tenantId",
+                              "part.$": "$.part"
+                            }
                           },
-                          "ResultPath": "$.textractStart",
-                          "Next": "PollWait10",
+                          "ResultPath": "$.textractInvoke",
+                          "Next": "MarkPartDone",
                           "Catch": [{ "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "FailPart" }]
                         },
-
-                        "PollWait10": { "Type": "Wait", "Seconds": 10, "Next": "PollTextract" },
-
-                        "PollTextract": {
-                          "Type": "Task",
-                          "Resource": "arn:aws:states:::aws-sdk:textract:getDocumentAnalysis",
-                          "Parameters": { "JobId.$": "$.textractStart.JobId" },
-                          "ResultPath": "$.textractPoll",
-                          "Next": "IsDone",
-                          "Catch": [{ "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "FailPart" }]
-                        },
-
-                        "IsDone": {
-                          "Type": "Choice",
-                          "Choices": [
-                            { "Variable": "$.textractPoll.JobStatus", "StringEquals": "SUCCEEDED", "Next": "MarkPartDone" },
-                            { "Variable": "$.textractPoll.JobStatus", "StringEquals": "FAILED", "Next": "FailPart" }
-                          ],
-                          "Default": "BackoffChoice"
-                        },
-
-                        "BackoffChoice": {
-                          "Type": "Choice",
-                          "Choices": [
-                            { "Variable": "$.pollCount", "NumericLessThanEquals": 6, "Next": "Wait30" },
-                            { "Variable": "$.pollCount", "NumericLessThanEquals": 20, "Next": "Wait60" }
-                          ],
-                          "Default": "Wait60"
-                        },
-
-                        "Wait30": {
-                          "Type": "Pass",
-                          "Parameters": {
-                            "jobId.$": "$.jobId",
-                            "tenantId.$": "$.tenantId",
-                            "options.$": "$.options",
-                            "part.$": "$.part",
-                            "textractStart.$": "$.textractStart",
-                            "pollCount.$": "States.MathAdd($.pollCount, 1)"
-                          },
-                          "Next": "PollWait30"
-                        },
-                        "PollWait30": { "Type": "Wait", "Seconds": 30, "Next": "PollTextract" },
-
-                        "Wait60": {
-                          "Type": "Pass",
-                          "Parameters": {
-                            "jobId.$": "$.jobId",
-                            "tenantId.$": "$.tenantId",
-                            "options.$": "$.options",
-                            "part.$": "$.part",
-                            "textractStart.$": "$.textractStart",
-                            "pollCount.$": "States.MathAdd($.pollCount, 1)"
-                          },
-                          "Next": "PollWait60"
-                        },
-                        "PollWait60": { "Type": "Wait", "Seconds": 60, "Next": "PollTextract" },
 
                         "MarkPartDone": {
                           "Type": "Task",
@@ -611,6 +606,7 @@ Resources:
                               ":u": { "S.$": "$$.State.EnteredTime" }
                             }
                           },
+                          "ResultPath": null,
                           "Next": "PartSucceeded",
                           "Catch": [{ "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "FailPart" }]
                         },
@@ -618,10 +614,12 @@ Resources:
                         "PartSucceeded": {
                           "Type": "Pass",
                           "Parameters": {
-                            "partIndex.$": "$.part.partIndex",
-                            "bucket.$": "$.part.bucket",
-                            "key.$": "$.part.key",
-                            "textractJobId.$": "$.textractStart.JobId"
+                            "partIndex.$": "$.textractInvoke.Payload.partIndex",
+                            "bucket.$": "$.textractInvoke.Payload.bucket",
+                            "key.$": "$.textractInvoke.Payload.key",
+                            "textractJobId.$": "$.textractInvoke.Payload.textractJobId",
+                            "textractRawBucket.$": "$.textractInvoke.Payload.textractRawBucket",
+                            "textractRawKey.$": "$.textractInvoke.Payload.textractRawKey"
                           },
                           "End": true
                         },
@@ -650,6 +648,7 @@ Resources:
                         ":u": { "S.$": "$$.State.EnteredTime" }
                       }
                     },
+                    "ResultPath": null,
                     "Next": "MarkPostProcessing",
                     "Catch": [{ "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "MarkFailed" }]
                   },
@@ -667,36 +666,25 @@ Resources:
                         ":u": { "S.$": "$$.State.EnteredTime" }
                       }
                     },
+                    "ResultPath": null,
                     "Next": "RunPostProcessor",
                     "Catch": [{ "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "MarkFailed" }]
                   },
 
                   "RunPostProcessor": {
                     "Type": "Task",
-                    "Resource": "arn:aws:states:::ecs:runTask.sync",
+                    "Resource": "arn:aws:states:::lambda:invoke",
+                    "TimeoutSeconds": ${PostprocessTimeoutSeconds},
                     "Parameters": {
-                      "LaunchType": "FARGATE",
-                      "Cluster": "${ProcessingCluster}",
-                      "TaskDefinition": "${PostProcessorTaskDefinition}",
-                      "NetworkConfiguration": {
-                        "AwsvpcConfiguration": {
-                          "Subnets": ${PrivateSubnetIdsJson},
-                          "SecurityGroups": ["${SecurityGroupId}"],
-                          "AssignPublicIp": "DISABLED"
-                        }
-                      },
-                      "Overrides": {
-                        "ContainerOverrides": [{
-                          "Name": "postprocess",
-                          "Environment": [
-                            {"Name": "JOB_ID", "Value.$": "$.jobId"},
-                            {"Name": "TENANT_ID", "Value.$": "$.tenantId"},
-                            {"Name": "TEXTRACT_JOBS_JSON", "Value.$": "States.JsonToString($.textractJobs)"},
-                            {"Name": "PARTS_JSON", "Value.$": "States.JsonToString($.parts)"}
-                          ]
-                        }]
+                      "FunctionName": "${PostProcessorFunction.Arn}",
+                      "Payload": {
+                        "jobId.$": "$.jobId",
+                        "tenantId.$": "$.tenantId",
+                        "parts.$": "$.parts",
+                        "textractJobs.$": "$.textractJobs"
                       }
                     },
+                    "ResultPath": null,
                     "Next": "MarkSucceeded",
                     "Catch": [{ "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "MarkFailed" }]
                   },
@@ -712,7 +700,7 @@ Resources:
                       "ExpressionAttributeValues": {
                         ":s": { "S": "SUCCEEDED" },
                         ":u": { "S.$": "$$.State.EnteredTime" },
-                        ":ob": { "S": "${ParsedBucket}" },
+                        ":ob": { "S": "${ParsedFinalBucket}" },
                         ":ok": { "S.$": "States.Format('{}/{}/output/document.json', $.tenantId, $.jobId)" }
                       }
                     },
@@ -733,25 +721,24 @@ Resources:
                         ":e": { "S.$": "States.JsonToString($.error)" }
                       }
                     },
-                    "End": true
+                    "ResultPath": null,
+                    "Next": "ExecutionFailed"
+                  },
+
+                  "ExecutionFailed": {
+                    "Type": "Fail",
+                    "Error": "JOB_FAILED",
+                    "Cause": "Job marked FAILED in DynamoDB"
                   }
                 }
               }
-
-
-
-          - PrivateSubnetIdsJson: !Join
-              - ""
-              - - '["'
-                - !Join ['","', !Ref PrivateSubnetIds]
-                - '"]'
+          - {}
   ############################################
   # Lambda: Job API (4 handlers)
   ############################################
   JobApiLambdaRole:
     Type: AWS::IAM::Role
     Properties:
-      RoleName: !Sub "${ProjectName}-${Environment}-jobapi"
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
         Statement:
@@ -773,6 +760,7 @@ Resources:
                 Resource:
                   - !Sub "${RawBucket.Arn}/*"
                   - !Sub "${ParsedBucket.Arn}/*"
+                  - !Sub "${ParsedFinalBucket.Arn}/*"
               - Effect: Allow
                 Action: [states:StartExecution]
                 Resource: !Ref OrchestratorStateMachine
@@ -780,9 +768,9 @@ Resources:
   CreateJobFunction:
     Type: AWS::Lambda::Function
     Properties:
-      FunctionName: !Sub "${ProjectName}-${Environment}-create-job"
-      Runtime: python3.12
-      Handler: index.handler
+      PackageType: Image
+      Code:
+        ImageUri: !Ref CreateJobFunctionImage
       Role: !GetAtt JobApiLambdaRole.Arn
       Timeout: 30
       MemorySize: 512
@@ -794,85 +782,13 @@ Resources:
           JOBS_TABLE: !Ref DocumentJobsTable
           PRESIGN_EXPIRY: !Ref PresignUrlExpirySeconds
           TTL_DAYS: !Ref JobTtlDays
-      Code:
-        ZipFile: |
-          import json, os, time, uuid
-          import boto3
-
-          ddb = boto3.client("dynamodb")
-          s3 = boto3.client("s3")
-
-          RAW_BUCKET = os.environ["RAW_BUCKET"]
-          JOBS_TABLE = os.environ["JOBS_TABLE"]
-          PRESIGN_EXPIRY = int(os.environ.get("PRESIGN_EXPIRY","3600"))
-          TTL_DAYS = int(os.environ.get("TTL_DAYS","30"))
-
-          def _resp(code, body, headers=None):
-              h = {"Content-Type":"application/json", "Access-Control-Allow-Origin":os.environ.get("FRONTEND_ORIGIN","*")}
-              if headers: h.update(headers)
-              return {"statusCode": code, "headers": h, "body": json.dumps(body)}
-
-          def handler(event, context):
-              try:
-                  body = json.loads(event.get("body") or "{}")
-                  tenant_id = body["tenantId"]
-                  filename = body["filename"]
-                  content_type = body.get("contentType","application/pdf")
-
-                  job_id = str(uuid.uuid4())
-                  key = f"{tenant_id}/{job_id}/input/{filename}"
-                  now = int(time.time())
-                  ttl = now + TTL_DAYS*24*3600
-
-                  upload_url = s3.generate_presigned_url(
-                      ClientMethod="put_object",
-                      Params={"Bucket": RAW_BUCKET, "Key": key, "ContentType": content_type},
-                      ExpiresIn=PRESIGN_EXPIRY
-                  )
-
-                  ddb.put_item(
-                      TableName=JOBS_TABLE,
-                      Item={
-                          "jobId": {"S": job_id},
-                          "tenantId": {"S": tenant_id},
-                          "status": {"S": "UPLOADING"},
-                          "inputBucket": {"S": RAW_BUCKET},
-                          "inputKey": {"S": key},
-                          "filename": {"S": filename},
-                          "contentType": {"S": content_type},
-                          "createdAt": {"S": __import__("datetime").datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")},
-                          "updatedAt": {"S": __import__("datetime").datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")},
-                          "ttlEpochSeconds": {"N": str(ttl)}
-                      }
-                  )
-
-                  return _resp(201, {
-                      "jobId": job_id,
-                      "status": "UPLOADING",
-                      "upload": {
-                          "method": "PUT",
-                          "url": upload_url,
-                          "headers": {"Content-Type": content_type},
-                          "expiresInSeconds": PRESIGN_EXPIRY,
-                          "s3": {"bucket": RAW_BUCKET, "key": key}
-                      },
-                      "links": {
-                          "start": f"/jobs/{job_id}/start",
-                          "status": f"/jobs/{job_id}",
-                          "result": f"/jobs/{job_id}/result"
-                      }
-                  })
-              except KeyError as e:
-                  return _resp(400, {"error":"BAD_REQUEST", "message": f"Missing field: {e}"})
-              except Exception as e:
-                  return _resp(500, {"error":"INTERNAL", "message": str(e)})
 
   StartJobFunction:
     Type: AWS::Lambda::Function
     Properties:
-      FunctionName: !Sub "${ProjectName}-${Environment}-start-job"
-      Runtime: python3.12
-      Handler: index.handler
+      PackageType: Image
+      Code:
+        ImageUri: !Ref StartJobFunctionImage
       Role: !GetAtt JobApiLambdaRole.Arn
       Timeout: 30
       MemorySize: 512
@@ -881,81 +797,13 @@ Resources:
           FRONTEND_ORIGIN: !Ref FrontendOrigin
           JOBS_TABLE: !Ref DocumentJobsTable
           STATE_MACHINE_ARN: !Ref OrchestratorStateMachine
-      Code:
-        ZipFile: |
-          import json, os, time
-          import boto3
-
-          ddb = boto3.client("dynamodb")
-          s3 = boto3.client("s3")
-          sfn = boto3.client("stepfunctions")
-
-          JOBS_TABLE = os.environ["JOBS_TABLE"]
-          SM_ARN = os.environ["STATE_MACHINE_ARN"]
-
-          def _resp(code, body):
-              return {"statusCode": code, "headers": {"Content-Type":"application/json","Access-Control-Allow-Origin":os.environ.get("FRONTEND_ORIGIN","*")}, "body": json.dumps(body)}
-
-          def handler(event, context):
-              try:
-                  job_id = event["pathParameters"]["jobId"]
-                  now = int(time.time())
-
-                  item = ddb.get_item(TableName=JOBS_TABLE, Key={"jobId":{"S":job_id}}).get("Item")
-                  if not item:
-                      return _resp(404, {"error":"NOT_FOUND","message":"job not found"})
-
-                  status = item.get("status",{}).get("S","")
-                  if status in ("STARTED","SPLITTING","TEXTRACT_RUNNING","POSTPROCESSING","SUCCEEDED"):
-                      return _resp(202, {"jobId": job_id, "status": status, "message":"already started", "links":{"status":f"/jobs/{job_id}","result":f"/jobs/{job_id}/result"}})
-                  if status == "FAILED":
-                      return _resp(409, {"error":"CONFLICT","message":"job already failed; create a new job"})
-
-                  bucket = item["inputBucket"]["S"]
-                  key = item["inputKey"]["S"]
-
-                  # Determine size (input.bytes) to drive split decision
-                  head = s3.head_object(Bucket=bucket, Key=key)
-                  bytes_ = int(head["ContentLength"])
-
-                  tenant_id = item["tenantId"]["S"]
-
-                  # Mark SUBMITTED
-                  ddb.update_item(
-                      TableName=JOBS_TABLE,
-                      Key={"jobId":{"S":job_id}},
-                      UpdateExpression="SET #s=:s, updatedAt=:u, inputBytes=:b",
-                      ExpressionAttributeNames={"#s":"status"},
-                      ExpressionAttributeValues={
-                          ":s":{"S":"SUBMITTED"},
-                          ":u":{"S": __import__("datetime").datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")},
-                          ":b":{"N":str(bytes_)}
-                      }
-                  )
-
-                  execution_input = {
-                      "jobId": job_id,
-                      "tenantId": tenant_id,
-                      "input": {"bucket": bucket, "key": key, "bytes": bytes_},
-                      "options": {"storeTextractRaw": True}
-                  }
-
-                  sfn.start_execution(
-                      stateMachineArn=SM_ARN,
-                      name=f"{job_id}-{now}",
-                      input=json.dumps(execution_input)
-                  )
-
-                  return _resp(202, {"jobId": job_id, "status":"SUBMITTED", "links":{"status":f"/jobs/{job_id}","result":f"/jobs/{job_id}/result"}})
-              except Exception as e:
-                  return _resp(500, {"error":"INTERNAL","message": str(e)})
 
   GetJobStatusFunction:
     Type: AWS::Lambda::Function
     Properties:
-      FunctionName: !Sub "${ProjectName}-${Environment}-get-job"
-      Runtime: python3.12
-      Handler: index.handler
+      PackageType: Image
+      Code:
+        ImageUri: !Ref GetJobStatusFunctionImage
       Role: !GetAtt JobApiLambdaRole.Arn
       Timeout: 10
       MemorySize: 256
@@ -963,64 +811,13 @@ Resources:
         Variables:
           FRONTEND_ORIGIN: !Ref FrontendOrigin
           JOBS_TABLE: !Ref DocumentJobsTable
-      Code:
-        ZipFile: |
-          import json, os
-          import boto3
-
-          ddb = boto3.client("dynamodb")
-          JOBS_TABLE = os.environ["JOBS_TABLE"]
-
-          def _resp(code, body, extra_headers=None):
-              h = {"Content-Type":"application/json","Access-Control-Allow-Origin":os.environ.get("FRONTEND_ORIGIN","*")}
-              if extra_headers: h.update(extra_headers)
-              return {"statusCode": code, "headers": h, "body": json.dumps(body)}
-
-          def handler(event, context):
-              job_id = event["pathParameters"]["jobId"]
-              item = ddb.get_item(TableName=JOBS_TABLE, Key={"jobId":{"S":job_id}}).get("Item")
-              if not item:
-                  return _resp(404, {"error":"NOT_FOUND","message":"job not found"})
-
-              def gS(k): return item.get(k,{}).get("S")
-              def gN(k):
-                  v = item.get(k,{}).get("N")
-                  return int(v) if v else None
-
-              out = {
-                  "jobId": gS("jobId"),
-                  "tenantId": gS("tenantId"),
-                  "status": gS("status"),
-                  "createdAt": gS("createdAt"),
-                  "updatedAt": gS("updatedAt"),
-                  "input": {
-                      "bucket": gS("inputBucket"),
-                      "key": gS("inputKey"),
-                      "bytes": gN("inputBytes"),
-                      "filename": gS("filename"),
-                      "contentType": gS("contentType")
-                  },
-                  "progress": {
-                      "partsTotal": gN("partsTotal"),
-                      "partsDone": gN("partsDone")
-                  },
-                  "output": {
-                      "bucket": gS("outputBucket"),
-                      "key": gS("outputKey")
-                  },
-                  "errorMessage": gS("errorMessage"),
-                  "links": {
-                      "result": f"/jobs/{job_id}/result"
-                  }
-              }
-              return _resp(200, out)
 
   GetJobResultFunction:
     Type: AWS::Lambda::Function
     Properties:
-      FunctionName: !Sub "${ProjectName}-${Environment}-get-result"
-      Runtime: python3.12
-      Handler: index.handler
+      PackageType: Image
+      Code:
+        ImageUri: !Ref GetJobResultFunctionImage
       Role: !GetAtt JobApiLambdaRole.Arn
       Timeout: 15
       MemorySize: 256
@@ -1029,45 +826,6 @@ Resources:
           FRONTEND_ORIGIN: !Ref FrontendOrigin
           JOBS_TABLE: !Ref DocumentJobsTable
           PRESIGN_EXPIRY: !Ref PresignUrlExpirySeconds
-      Code:
-        ZipFile: |
-          import json, os
-          import boto3
-
-          ddb = boto3.client("dynamodb")
-          s3 = boto3.client("s3")
-
-          JOBS_TABLE = os.environ["JOBS_TABLE"]
-          PRESIGN_EXPIRY = int(os.environ.get("PRESIGN_EXPIRY","3600"))
-
-          def _resp(code, body, extra_headers=None):
-              h = {"Content-Type":"application/json","Access-Control-Allow-Origin":os.environ.get("FRONTEND_ORIGIN","*")}
-              if extra_headers: h.update(extra_headers)
-              return {"statusCode": code, "headers": h, "body": json.dumps(body)}
-
-          def handler(event, context):
-              job_id = event["pathParameters"]["jobId"]
-              item = ddb.get_item(TableName=JOBS_TABLE, Key={"jobId":{"S":job_id}}).get("Item")
-              if not item:
-                  return _resp(404, {"error":"NOT_FOUND","message":"job not found"})
-
-              status = item.get("status",{}).get("S","")
-              if status != "SUCCEEDED":
-                  # Hint the client how long to wait (simple backoff)
-                  retry = 2 if status in ("SUBMITTED","STARTED","SPLITTING","TEXTRACT_RUNNING") else 5
-                  return _resp(202, {"jobId": job_id, "status": status, "retryAfterSeconds": retry})
-
-              bucket = item.get("outputBucket",{}).get("S")
-              key = item.get("outputKey",{}).get("S")
-              if not bucket or not key:
-                  return _resp(500, {"error":"INTERNAL","message":"missing output pointer"})
-
-              url = s3.generate_presigned_url(
-                  ClientMethod="get_object",
-                  Params={"Bucket": bucket, "Key": key},
-                  ExpiresIn=PRESIGN_EXPIRY
-              )
-              return _resp(200, {"jobId": job_id, "status":"SUCCEEDED", "downloadUrl": url, "expiresInSeconds": PRESIGN_EXPIRY})
 
   ############################################
   # API Gateway REST API + Lambda proxy integrations
@@ -1311,9 +1069,13 @@ Outputs:
     Value: !Ref RawBucket
   ParsedBucketName:
     Value: !Ref ParsedBucket
+  ParsedFinalBucketName:
+    Value: !Ref ParsedFinalBucket
   JobsTableName:
     Value: !Ref DocumentJobsTable
   StateMachineArn:
     Value: !Ref OrchestratorStateMachine
-  ClusterName:
-    Value: !Ref ProcessingCluster
+  SplitterFunctionArn:
+    Value: !GetAtt SplitterFunction.Arn
+  PostProcessorFunctionArn:
+    Value: !GetAtt PostProcessorFunction.Arn

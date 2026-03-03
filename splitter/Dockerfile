@@ -1,24 +1,10 @@
-# splitter/Dockerfile
-FROM python:3.12-slim
+FROM public.ecr.aws/lambda/python:3.12
 
-# Install qpdf (and minimal deps)
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    qpdf \
-    ca-certificates \
-  && rm -rf /var/lib/apt/lists/*
+RUN dnf install -y qpdf && dnf clean all
 
-# Create non-root user
-RUN useradd -m -u 10001 appuser
-WORKDIR /app
+COPY splitter/requirements.txt ${LAMBDA_TASK_ROOT}/requirements.txt
+RUN pip install --no-cache-dir -r ${LAMBDA_TASK_ROOT}/requirements.txt
 
-# Install python deps
-COPY splitter/requirements.txt /app/requirements.txt
-RUN pip install --no-cache-dir -r /app/requirements.txt
+COPY splitter/splitter.py ${LAMBDA_TASK_ROOT}/splitter.py
 
-# Copy code
-COPY splitter/splitter.py /app/splitter.py
-
-USER 10001
-
-# Entrypoint
-CMD ["python", "/app/splitter.py"]
+CMD ["splitter.handler"]

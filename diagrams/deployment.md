@@ -1,5 +1,4 @@
 ```plantuml
-
 @startuml
 node "Client Devices" as CLIENT {
   artifact "Browser / App" as APP
@@ -8,8 +7,8 @@ node "Client Devices" as CLIENT {
 node "AWS Account / VPC" as AWS {
   node "API Layer" {
     node "API Gateway" as GW
-    node "Compute" {
-      artifact "Lambda (Job API)\nOR ECS Service (FastAPI)" as API
+    node "Lambda" {
+      artifact "Create/Start/Status/Result\nJob API Lambdas" as API
     }
   }
 
@@ -17,7 +16,8 @@ node "AWS Account / VPC" as AWS {
     database "DynamoDB\nDocumentJobs" as DDB
     node "S3" {
       artifact "Raw Bucket" as RAW
-      artifact "Parsed Bucket" as PARSED
+      artifact "Parsed Bucket (raw textract json)" as PARSED
+      artifact "Parsed Final Bucket" as PARSED_FINAL
     }
   }
 
@@ -26,9 +26,10 @@ node "AWS Account / VPC" as AWS {
   }
 
   node "Processing Layer" {
-    node "ECS Fargate" {
-      artifact "Split Task" as SPLIT
-      artifact "PostProcess Task" as POST
+    node "Lambda" {
+      artifact "Splitter" as SPLIT
+      artifact "Textract Worker" as TXW
+      artifact "PostProcess" as POST
     }
     node "Managed ML Service" {
       artifact "Textract Async" as TEXTRACT
@@ -46,18 +47,21 @@ API --> DDB : Read/Write
 API --> RAW : Presign/Upload metadata
 API --> SFN : StartExecution
 
-SFN --> SPLIT : RunTask (conditional)
+SFN --> SPLIT : Invoke (conditional)
 SPLIT --> RAW : Write parts
-SFN --> TEXTRACT : Start/ Poll / Get results
-SFN --> POST : RunTask
-POST --> PARSED : Write outputs
+SFN --> TXW : Invoke per part (parallel Map)
+TXW --> TEXTRACT : Start + Poll
+TXW --> PARSED : Write raw textract json
+SFN --> POST : Invoke
+POST --> PARSED : Read raw textract json
+POST --> PARSED_FINAL : Write outputs
 POST --> DDB : Update status
-API --> PARSED : Presign result
+API --> PARSED_FINAL : Presign result
 
 API --> CW
 SFN --> CW
 SPLIT --> CW
+TXW --> CW
 POST --> CW
 @enduml
-
 ```

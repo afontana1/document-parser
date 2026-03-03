@@ -27,6 +27,8 @@ class DocumentMetadata {
   +string sha256
   +int partsCount
   +list<string> partS3Uris
+  +list<string> textractRawS3Uris
+  +string parsedFinalS3Uri
   +float ocrConfidenceAvg
   +float ocrConfidenceMin
   +float ocrConfidenceP95
@@ -41,9 +43,9 @@ class Warning {
 
 class Provenance {
   +string extractor  <<TEXTRACT>>
-  +string extractorJobId
+  +list<string> extractorJobIds
   +string region
-  +list<string> rawResultS3Uris
+  +string invocationPath  <<SFN_MAP->LAMBDA_WORKER>>
   +string notes
 }
 
